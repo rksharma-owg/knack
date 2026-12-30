@@ -1,0 +1,114 @@
+name: Knack 332 preflight
+on:
+  push:
+    branches:
+      - ci/332-yaml-wrapped-keys
+    paths:
+      - .github/workflows/knack-332-preflight.yml
+
+permissions:
+  contents: read
+
+env:
+  CANDIDATE_SHA: 57c86e465b50eac1aeb95c63e8de731d394bf755
+  BASE_SHA: 52f769a135a2c18326e025f510c031c99dfc5f69
+
+jobs:
+  automation:
+    name: tox ${{ matrix.tox }} (${{ matrix.revision }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        revision: [candidate, baseline]
+        python: ['3.10', '3.11', '3.12', '3.13', '3.14']
+        include:
+          - python: '3.10'
+            tox: py310
+          - python: '3.11'
+            tox: py311
+          - python: '3.12'
+            tox: py312
+          - python: '3.13'
+            tox: py313
+          - python: '3.14'
+            tox: py314
+    env:
+      EXPECTED_SHA: ${{ matrix.revision == 'candidate' && '57c86e465b50eac1aeb95c63e8de731d394bf755' || '52f769a135a2c18326e025f510c031c99dfc5f69' }}
+      TOXENV: ${{ matrix.tox }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ env.EXPECTED_SHA }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Verify checkout and Python version
+        env:
+          REVISION: ${{ matrix.revision }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          if [ "$REVISION" = candidate ]; then
+            test "$(git rev-parse HEAD^)" = "$BASE_SHA"
+          fi
+          echo "Tested SHA: $(git rev-parse HEAD) (dev baseline: $BASE_SHA)"
+          python -VV
+      - name: Install tox
+        run: python -m pip install --upgrade pip tox
+      - name: Run repository tox checks
+        id: tox
+        run: python -m tox
+      - name: Collect unit and example test results if tox failed
+        if: failure() && steps.tox.outcome == 'failure'
+        run: |
+          test_python=".tox/$TOXENV/bin/python"
+          if [ -x "$test_python" ]; then
+            "$test_python" -m pytest -q
+            "$test_python" ./examples/test_exapp
+          fi
+
+  package:
+    name: Build and smoke-test package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.14'
+      - name: Verify checkout and build wheel and sdist
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test "$(git rev-parse HEAD^)" = "$BASE_SHA"
+          echo "Tested SHA: $(git rev-parse HEAD) (dev baseline: $BASE_SHA)"
+          python -VV
+          python -m pip install --upgrade pip setuptools wheel
+          python setup.py bdist_wheel -d "$RUNNER_TEMP/dist"
+          python setup.py sdist -d "$RUNNER_TEMP/dist"
+          ls -l "$RUNNER_TEMP/dist"
+      - name: Smoke-test the installed wheel outside the checkout
+        working-directory: ${{ runner.temp }}
+        run: |
+          python -m venv "$RUNNER_TEMP/wheel-env"
+          "$RUNNER_TEMP/wheel-env/bin/python" -m pip install "$RUNNER_TEMP"/dist/*.whl
+          "$RUNNER_TEMP/wheel-env/bin/python" - <<'PY'
+          from pathlib import Path
+          from sys import prefix
+          from types import SimpleNamespace
+
+          import yaml
+          from knack import util
+          from knack.output import format_yaml
+          from knack.validators import DefaultInt, DefaultStr
+
+          assert Path(util.__file__).is_relative_to(prefix), util.__file__
+          for data in ({DefaultInt(0): "numeric", "0": "text"}, {0: "numeric", DefaultStr("0"): "text"}):
+              actual = yaml.safe_load(format_yaml(SimpleNamespace(result=util.todict(data))))
+              assert actual == {0: "numeric", "0": "text"}, actual
+          print("Installed wheel preserved both wrapped-key cases")
+          PY
